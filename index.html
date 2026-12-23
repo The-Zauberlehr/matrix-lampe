@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Matrix-Lampe</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef0f4;--fg:#1d2230;--card:#fff;--line:#c9ced9;--glow:#ff9c40}
+@media (prefers-color-scheme:dark){:root{--bg:#171a24;--fg:#eceef5;--card:#232838;--line:#3b4256}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 ui-rounded,system-ui,sans-serif}
+main{max-width:26rem;margin:auto;padding:1.25rem}
+h1{font-size:1.4rem;margin:0}
+#lamp{width:8rem;height:10rem;margin:1.5rem auto;border-radius:3rem 3rem 2rem 2rem;
+ background:repeating-linear-gradient(45deg,#fff3 0 2px,transparent 2px 7px),var(--glow);
+ box-shadow:0 0 3rem var(--glow);transition:.3s}
+#lamp.off{background:var(--line);box-shadow:none}
+button{font:inherit;color:inherit;background:var(--card);border:2px solid var(--line);
+ border-radius:.8rem;padding:.8rem;width:100%}
+button.active{border-color:var(--glow);box-shadow:inset 0 0 0 2px var(--glow)}
+button:disabled,input:disabled{opacity:.45}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+h2{font-size:1rem;margin:1.5rem 0 .6rem}
+input[type=range]{width:100%;accent-color:var(--glow)}
+input[type=color]{width:100%;height:3.5rem;border:0;background:none;padding:0}
+#status{margin:.3rem 0 1rem;min-height:1.4em}
+</style>
+</head>
+<body>
+<main>
+ <h1>Matrix-Lampe</h1>
+ <p id="status" role="status">Nicht verbunden</p>
+ <button id="connect">Verbinden</button>
+ <div id="lamp" class="off"></div>
+ <button id="power" class="ctl" disabled>Einschalten</button>
+ <h2><label for="bright">Helligkeit</label></h2>
+ <input id="bright" class="ctl" type="range" min="8" max="180" value="40" disabled>
+ <h2>Weißtöne</h2>
+ <div class="grid" id="whites"></div>
+ <h2>Stimmungen</h2>
+ <div class="grid" id="moods"></div>
+ <h2><label for="color">Eigene Farbe</label></h2>
+ <input id="color" class="ctl" type="color" value="#0000ff" disabled>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const uuid = n => BluetoothUUID.getService(n);
+// [Szenennummer, Name, Farbe für die Vorschau]
+const WHITES = [[7,'Abendlicht','#ff7a1a'],[0,'Warmweiß','#ffa348'],
+  [8,'Neutralweiß','#ffd9ae'],[9,'Kaltweiß','#dde6ff']];
+const MOODS = [[3,'Kaminfeuer','#ff5a00'],[4,'Sonnenuntergang','#ff4f7a'],[5,'Aurora','#2fd6a0'],
+  [1,'Regenbogen','#b06bff'],[2,'Eigene Farbe',null],[6,'Atmen',null]];
+const state = {power:0, scene:0, bright:40, color:'#0000ff'};
+let device, chr = {}, queue = Promise.resolve(), pending = {};
+
+for (const [list, box] of [[WHITES,'whites'],[MOODS,'moods']]) {
+  for (const [id, name] of list) {
+    const b = document.createElement('button');
+    b.textContent = name; b.dataset.scene = id; b.className = 'ctl'; b.disabled = true;
+    b.onclick = () => { send('scene', [id]); send('power', [1]); state.scene = id; state.power = 1; render(); };
+    $(box).append(b);
+  }
+}
+
+// Bluetooth erlaubt nur einen Zugriff gleichzeitig
+function run(task) {
+  const result = queue.then(task);
+  queue = result.catch(() => {});
+  return result;
+}
+// Bei schnellen Reglerbewegungen nur den neuesten Wert senden
+function send(key, bytes) {
+  const waiting = key in pending;
+  pending[key] = new Uint8Array(bytes);
+  if (waiting) return;
+  run(async () => {
+    const data = pending[key]; delete pending[key];
+    const c = chr[key];
+    if (c.writeValueWithResponse) await c.writeValueWithResponse(data);
+    else await c.writeValue(data);
+  }).catch(e => $('status').textContent = 'Senden fehlgeschlagen: ' + e.message);
+}
+
+async function refresh() {
+  for (const key in chr) {
+    const v = await run(() => chr[key].readValue());
+    if (key in pending) continue;
+    if (key === 'color')
+      state.color = '#' + [0,1,2].map(i => v.getUint8(i).toString(16).padStart(2,'0')).join('');
+    else state[key] = v.getUint8(0);
+  }
+  render();
+}
+
+function render() {
+  const all = [...WHITES, ...MOODS];
+  const entry = all.find(s => s[0] === state.scene);
+  document.documentElement.style.setProperty('--glow', (entry && entry[2]) || state.color);
+  $('lamp').classList.toggle('off', !state.power);
+  $('power').textContent = state.power ? 'Ausschalten' : 'Einschalten';
+  document.querySelectorAll('[data-scene]').forEach(b =>
+    b.classList.toggle('active', Number(b.dataset.scene) === state.scene));
+  if (document.activeElement !== $('bright')) $('bright').value = state.bright;
+  if (document.activeElement !== $('color')) $('color').value = state.color;
+}
+
+function setConnected(on) {
+  document.querySelectorAll('.ctl').forEach(e => e.disabled = !on);
+  $('connect').textContent = on ? 'Trennen' : 'Verbinden';
+  $('status').textContent = on ? 'Verbunden' : 'Nicht verbunden';
+}
+
+$('connect').onclick = async () => {
+  if (device?.gatt.connected) return device.gatt.disconnect();
+  if (!navigator.bluetooth) {
+    $('status').textContent = 'Kein Web-Bluetooth. Android: Chrome, iPhone: Bluefy verwenden.';
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{name: 'Matrix'}], optionalServices: [uuid(0xFFF0)]});
+    device.ongattserverdisconnected = () => { chr = {}; pending = {}; setConnected(false); };
+    $('status').textContent = 'Verbinde …';
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(uuid(0xFFF0));
+    const ids = {power:0xFFF1, scene:0xFFF2, color:0xFFF3, bright:0xFFF4};
+    for (const key in ids) chr[key] = await service.getCharacteristic(uuid(ids[key]));
+    await refresh();
+    setConnected(true);
+  } catch (e) {
+    device?.gatt.disconnect();
+    $('status').textContent = 'Verbindung nicht möglich: ' + e.message;
+  }
+};
+
+$('power').onclick = () => { state.power = state.power ? 0 : 1; send('power', [state.power]); render(); };
+$('bright').oninput = e => { state.bright = Number(e.target.value); send('bright', [state.bright]); };
+$('color').oninput = e => {
+  state.color = e.target.value;
+  send('color', [1,3,5].map(i => parseInt(state.color.substr(i,2), 16)));
+  // Die Lampe springt dabei auf "Eigene Farbe"; beim Atmen dort bleiben
+  if (state.scene === 6) send('scene', [6]); else state.scene = 2;
+  state.power = 1; render();
+};
+
+// Änderungen am Touchsensor übernehmen
+setInterval(() => { if (!document.hidden && device?.gatt.connected) refresh().catch(() => {}); }, 2000);
+// Beim Verlassen der Seite trennen, damit andere sich verbinden können
+document.addEventListener('visibilitychange', () => { if (document.hidden) device?.gatt.disconnect(); });
+</script>
+</body>
+</html>
